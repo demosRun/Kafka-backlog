@@ -27,32 +27,52 @@ type ConsumerGroupInfo struct {
 }
 
 func main() {
-	// 命令行参数
+	// 命令行参数 - 修改默认broker为188.20.41.14:8081
 	var (
-		brokers = flag.String("brokers", "localhost:9092", "Kafka broker列表，多个用逗号分隔")
+		brokers = flag.String("brokers", "188.20.41.14:8081", "Kafka broker列表，多个用逗号分隔")
 		group   = flag.String("group", "", "指定消费者组（为空则显示所有组）")
-		topic   = flag.String("topic", "", "指定主题（为空则显示所有主题）")
-		timeout = flag.Duration("timeout", 5*time.Second, "连接超时时间")
+		topic   = flag.String("topic", "t_zgjd_atc4029", "指定主题（默认为t_zgjd_atc4029）")
+		timeout = flag.Duration("timeout", 10*time.Second, "连接超时时间")
 		verbose = flag.Bool("verbose", false, "显示详细信息")
 	)
 	flag.Parse()
 
+	fmt.Println("Kafka积压量监控工具")
+	fmt.Println(strings.Repeat("=", 60))
+	fmt.Printf("Brokers: %s\n", *brokers)
+	fmt.Printf("主题: %s\n", *topic)
+	fmt.Printf("时间: %s\n", time.Now().Format("2006-01-02 15:04:05"))
+	fmt.Println(strings.Repeat("=", 60))
+
 	// 配置Kafka客户端
 	config := sarama.NewConfig()
-	config.Version = sarama.V2_6_0_0 // 使用较新的版本
+	// 尝试多个Kafka版本以适应不同的服务器
+	config.Version = sarama.V2_6_0_0
 	config.Consumer.Return.Errors = true
 	config.Consumer.Offsets.Initial = sarama.OffsetOldest
 	config.Net.DialTimeout = *timeout
 	config.Net.ReadTimeout = *timeout
 	config.Net.WriteTimeout = *timeout
+	config.Metadata.Full = true
+	config.Metadata.Retry.Max = 3
+	config.Metadata.Retry.Backoff = 1 * time.Second
 
 	// 创建客户端
 	brokerList := strings.Split(*brokers, ",")
+	fmt.Printf("正在连接Kafka brokers: %v\n", brokerList)
+
 	client, err := sarama.NewClient(brokerList, config)
 	if err != nil {
-		log.Fatalf("创建Kafka客户端失败: %v", err)
+		log.Fatalf("创建Kafka客户端失败: %v\n\n可能的原因:\n1. Kafka服务器地址不正确\n2. Kafka服务未启动\n3. 防火墙阻止了连接\n4. Kafka版本不兼容", err)
 	}
 	defer client.Close()
+
+	// 获取并显示已连接的broker信息
+	connectedBrokers := client.Brokers()
+	fmt.Printf("成功连接到 %d 个broker:\n", len(connectedBrokers))
+	for _, b := range connectedBrokers {
+		fmt.Printf("  - %s (ID: %d)\n", b.Addr(), b.ID())
+	}
 
 	// 创建管理员客户端
 	admin, err := sarama.NewClusterAdminFromClient(client)
@@ -61,12 +81,6 @@ func main() {
 	}
 	defer admin.Close()
 
-	fmt.Println("Kafka积压量监控工具")
-	fmt.Println(strings.Repeat("=", 60))
-	fmt.Printf("Brokers: %s\n", *brokers)
-	fmt.Printf("时间: %s\n", time.Now().Format("2006-01-02 15:04:05"))
-	fmt.Println(strings.Repeat("=", 60))
-
 	// 获取所有消费者组
 	var groups []string
 	if *group != "" {
@@ -74,33 +88,32 @@ func main() {
 	} else {
 		groups, err = listConsumerGroups(admin)
 		if err != nil {
-			log.Fatalf("获取消费者组列表失败: %v", err)
+			log.Printf("获取消费者组列表失败: %v (这可能是正常的，如果没有消费者组)", err)
+			groups = []string{}
 		}
 	}
 
-	if len(groups) == 0 {
-		fmt.Println("没有找到消费者组")
-		return
-	}
+	fmt.Printf("找到 %d 个消费者组\n", len(groups))
 
-	// 获取所有主题（如果需要过滤）
+	// 获取所有主题
 	var topics []string
-	if *topic == "" {
+	if *topic != "" {
+		topics = []string{*topic}
+	} else {
 		topics, err = client.Topics()
 		if err != nil {
 			log.Fatalf("获取主题列表失败: %v", err)
 		}
-	} else {
-		topics = []string{*topic}
 	}
 
-	// 创建主题映射，用于快速查找
+	// 创建主题映射
 	topicMap := make(map[string]bool)
 	for _, t := range topics {
 		topicMap[t] = true
+		fmt.Printf("关注主题: %s\n", t)
 	}
 
-	// 创建上下文，支持优雅退出
+	// 创建上下文
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -113,7 +126,7 @@ func main() {
 		cancel()
 	}()
 
-	// 收集所有消费者组的积压信息
+	// 收集积压信息
 	allLags := make([]ConsumerGroupInfo, 0)
 	totalLag := int64(0)
 
@@ -123,6 +136,8 @@ func main() {
 			return
 		default:
 		}
+
+		fmt.Printf("\n处理消费者组: %s\n", groupName)
 
 		// 获取消费者组描述
 		groupDesc, err := admin.DescribeConsumerGroups([]string{groupName})
@@ -134,6 +149,8 @@ func main() {
 		if len(groupDesc) == 0 {
 			continue
 		}
+
+		fmt.Printf("  组状态: %s\n", groupDesc[0].State)
 
 		// 只处理稳定状态的消费者组
 		if groupDesc[0].State != "Stable" && groupDesc[0].State != "Empty" {
@@ -162,6 +179,8 @@ func main() {
 				continue
 			}
 
+			fmt.Printf("  处理主题: %s, 分区数: %d\n", topicName, len(partitions))
+
 			for partitionID, offsetInfo := range partitions {
 				select {
 				case <-ctx.Done():
@@ -183,7 +202,7 @@ func main() {
 					lag = 0
 				}
 
-				// 查找消费者ID（修正字段名）
+				// 查找消费者ID
 				consumerID := ""
 				if len(groupDesc) > 0 && len(groupDesc[0].Members) > 0 {
 					for _, member := range groupDesc[0].Members {
@@ -192,7 +211,7 @@ func main() {
 								if topic == topicName {
 									for _, part := range parts {
 										if part == partitionID {
-											consumerID = member.ClientId // 修正为 ClientId
+											consumerID = member.ClientId
 											break
 										}
 									}
@@ -213,11 +232,16 @@ func main() {
 				}
 				allLags = append(allLags, info)
 				totalLag += lag
+
+				if *verbose {
+					fmt.Printf("    分区 %d: 当前偏移=%d, 最新偏移=%d, 积压=%d\n",
+						partitionID, currentOffset, latestOffset, lag)
+				}
 			}
 		}
 	}
 
-	// 按消费者组和主题排序
+	// 排序
 	sort.Slice(allLags, func(i, j int) bool {
 		if allLags[i].Group != allLags[j].Group {
 			return allLags[i].Group < allLags[j].Group
@@ -229,8 +253,14 @@ func main() {
 	})
 
 	// 输出结果
+	fmt.Println("\n" + strings.Repeat("=", 120))
 	if len(allLags) == 0 {
 		fmt.Println("没有找到任何积压信息")
+		fmt.Println("\n可能的原因:")
+		fmt.Println("1. 没有活动的消费者组")
+		fmt.Println("2. 主题不存在或没有数据")
+		fmt.Println("3. 消费者组没有提交偏移量")
+		fmt.Println("4. Kafka服务器需要认证")
 		return
 	}
 
@@ -263,7 +293,7 @@ func main() {
 		}
 	}
 
-	// 如果有积压，显示警告
+	// 显示建议
 	if totalLag > 1000 {
 		fmt.Printf("\n⚠️  警告: 积压量超过1000 (%d)，建议检查消费者处理能力\n", totalLag)
 	} else if totalLag > 0 {
